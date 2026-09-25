@@ -112,10 +112,16 @@ Na Verceli nič nebeží samo od seba, funkcia sa prebudí len na požiadavku.
 Pripomienku preto spúšťa **Vercel Cron**, nastavený vo `vercel.json`:
 
 ```json
-"crons": [{ "path": "/api/cron/reminders", "schedule": "0 7 * * *" }]
+"crons": [
+  { "path": "/api/cron/reminders", "schedule": "0 7 * * *" },
+  { "path": "/api/cron/keepalive", "schedule": "0 19 * * *" }
+]
 ```
 
-Rozvrh je v UTC, takže 7:00 UTC je 9:00 v lete a 8:00 v zime.
+Rozvrh je v UTC, takže 7:00 UTC je 9:00 v lete a 8:00 v zime. Na pláne Hobby
+Vercel spustí úlohu kedykoľvek v rámci danej hodiny, nie na minútu presne, a
+povolí len denné rozvrhy — častejší by build odmietol. O druhej úlohe viac
+v časti [Udržiavanie databázy](#udržiavanie-databázy-cron).
 
 Endpoint chráni `CRON_SECRET`. Vercel ho pri každom behu pošle sám v hlavičke
 `Authorization: Bearer …`, stačí ho mať medzi premennými projektu; vygeneruj ho
@@ -186,7 +192,7 @@ v nastaveniach.
 | `BREVO_API_KEY`       | kľúč k Brevu; bez neho sa e-maily neposielajú                    |
 | `MAIL_FROM`           | adresa odosielateľa, overená v Breve                             |
 | `MAIL_ADMIN`          | kam chodia upozornenia o nových žiadostiach                       |
-| `CRON_SECRET`         | chráni `/api/cron/reminders`; bez neho cron dostane 401           |
+| `CRON_SECRET`         | chráni `/api/cron/*`; bez neho cron dostane 401 a neprebehne       |
 | `SITE_URL`            | verejná adresa stránky pre odkazy v e-mailoch                    |
 | `DATABASE_URL`        | adresa Postgresu (Supabase); má prednosť pred Tursom              |
 | `TURSO_DATABASE_URL`  | adresa Turso databázy                                             |
@@ -216,6 +222,38 @@ primárneho kľúča a typ celého čísla. Ostatné — `ON CONFLICT`, `COALESC
 Vďaka tomu sa dá medzi Supabase a Tursom prepnúť zmenou premennej prostredia,
 bez zásahu do kódu. Schéma sa vytvorí sama pri prvej požiadavke.
 
+### Udržiavanie databázy (cron)
+
+Mimo sezóny si nikto nič nerezervuje a jediné, čo by databázu budilo, je ranný
+cron pripomienok s dvoma dotazmi. Pre Supabase, ktorý chce „zopár požiadaviek
+denne", je to na hrane. Preto každý večer o 19:00 UTC (21:00 v lete) beží
+`/api/cron/keepalive` — na opačnej strane dňa než pripomienky — a pošle päť
+samostatných dotazov:
+
+1. `SELECT 1` — spojenie funguje
+2. zápis času do tabuľky `heartbeat` — zápis je najjednoznačnejšia aktivita
+3. spätné čítanie toho zápisu — overí, že naozaj prešiel
+4. `COUNT(*)` nad rezerváciami — dotaz na skutočnú tabuľku aplikácie
+5. zmazanie záznamov obmedzovača starších ako deň — `rate_hits` inak rastie donekonečna
+
+**Ak databáza neodpovie, správcovi (`MAIL_ADMIN`) odíde e-mail** s návodom na
+obnovu. Chybu zachytí aj vtedy, keď padne hneď pri štarte funkcie: keep-alive je
+zaregistrovaný pred middlewarom, ktorý pripravuje schému, takže ho pozastavená
+databáza nezhodí skôr, než stihne napísať. Adresa databázy s heslom sa z chybovej
+správy odstráni, do e-mailu sa nedostane. E-mail posiela len naplánovaný beh,
+takže pri dlhšom výpadku príde najviac jeden denne.
+
+**Vercel** na nečinnosť nereaguje — funkcie sa spúšťajú na požiadavku a medzi nimi
+nebežia vôbec, nemajú čo zaspať. Nič udržiavať netreba; obe denné úlohy ho aj tak
+prebudia.
+
+Runtime logy na Verceli Hobby vydržia len krátko, takže z nich sa spätne nezistí,
+či cron chodí každý deň. Každý naplánovaný beh si preto zapíše čas do tabuľky
+`heartbeat` a panel ho ukáže v okne **Nastavenia → Databáza a cron**. Keď sa úloha
+vyše dňa neozve, panel to vyznačí. Tlačidlo **Overiť databázu teraz** spustí tú
+istú kontrolu ručne; zapisuje sa zvlášť, aby nezakrylo, že automatický beh
+vypadol.
+
 ## Nasadenie na Vercel
 
 Serverless funkcia má dočasný súborový systém, takže lokálny súbor tam nestačí —
@@ -236,11 +274,17 @@ funkcie a Supabase by ich pri návale minul. Pooler (Supavisor) v transakčnom
 režime ich zdieľa; ovládač preto beží s vypnutými *prepared statements*, čo
 tento režim vyžaduje.
 
-**Na čo si dať pozor:** projekt v bezplatnom pásme Supabase sa po približne
-týždni bez jediného dopytu uspí a prvá ďalšia požiadavka počká, kým sa zobudí.
-Pri sezónnej stránke sa to stane cez zimu takmer isto. Nie je to porucha a dáta
-sa nestrácajú, ale ak chceš mať istotu, buď si projekt raz za čas otvor, alebo
-zvoľ Turso — to sa neuspáva.
+**Na čo si dať pozor:** Supabase na bezplatnom pláne **pozastaví** projekt, ktorý
+za posledných 7 dní nemal dosť databázovej aktivity. Podľa [dokumentácie](https://supabase.com/docs/guides/platform/free-project-pausing)
+na udržanie treba „zopár požiadaviek do databázy každý deň". Pozastavený projekt
+sa **sám nezobudí** — stránka nevie ukázať kalendár ani prijať žiadosť, kým ho
+vlastník ručne neobnoví. Pri sezónnej stránke by sa to cez zimu stalo takmer
+isto; preto beží [udržiavanie databázy](#udržiavanie-databázy-cron).
+
+Ak sa to aj tak stane: [supabase.com/dashboard](https://supabase.com/dashboard) →
+projekt → **Resume project**. Obnoviť sa dá do 90 dní od pozastavenia, údaje
+ostanú zachované. Supabase týždeň vopred pošle varovný e-mail. Jedinou úplnou
+zárukou je platený plán Pro — ten sa nepozastavuje nikdy.
 
 ### S Tursom
 
@@ -360,12 +404,20 @@ RES_LIMIT_MAX=500 RES_BURST_MAX=500 LOGIN_MAX=500 npm start
 Tie isté premenné slúžia aj v prevádzke, keby za jednou obecnou IP adresou bolo
 priveľa domácností a limit im zamykal susedov.
 
+Audit si berie voľné termíny z kalendára a v sekciách 5 a 6 siaha až po
+sedemnásty. Ku koncu sezóny ich toľko nie je, takže tieto kontroly zlyhajú bez
+toho, že by bolo niečo pokazené. Spúšťaj ho v sezóne, prípadne na čas auditu
+posuň koniec sezóny v nastaveniach.
+
 ## Test e-mailov a pripomienok
 
-`scripts/test-emails.mjs` prejde 46 kontrol nad všetkým, čo sa posiela mimo
+`scripts/test-emails.mjs` prejde 74 kontrol nad všetkým, čo sa posiela mimo
 bežnej žiadosti: padnutý náhradný termín (obsadený aj zablokovaný), pripomienku
 deň pred premietaním aj jej záchranu v deň premietania, presun termínu, ochranu
-cron endpointu a to, že zlyhané odoslanie sa neoznačí ako hotové.
+cron endpointu a to, že zlyhané odoslanie sa neoznačí ako hotové. K tomu
+udržiavanie databázy: záznam o behu, upratovanie obmedzovača, výpadok za behu
+aj výpadok hneď pri štarte funkcie — ten beží v samostatnom procese s Postgresom
+na porte, kde nič nepočúva, presne ako pri pozastavenom Supabase.
 
 ```bash
 node scripts/test-emails.mjs

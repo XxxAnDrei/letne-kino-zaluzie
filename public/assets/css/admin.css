@@ -446,3 +446,9 @@ body.admin {
 .admin__main {
   grid-template-columns: minmax(0, 1fr);
 }
+
+/* Naplánovaná úloha sa vyše dňa neozvala — jediný stav v paneli, ktorý volá po zásahu. */
+.hb-late {
+  color: var(--ember);
+  font-weight: 600;
+}

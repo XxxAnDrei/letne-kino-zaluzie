@@ -197,6 +197,67 @@ export function adminNewRequest(r, settings) {
   return { subject: `Nová žiadosť ${r.ref} · ${formatSkShort(r.date)}`, text, html };
 }
 
+/* ----------------------------------------- 1b. databáza neodpovedá */
+
+/*
+ * Posiela ho len naplánovaná kontrola, nie tlačidlo v paneli — kto klikol,
+ * chybu vidí na obrazovke. Kontrola beží raz denne, takže kým výpadok trvá,
+ * príde najviac jeden e-mail za deň; stav si nemá kam zapísať, databáza
+ * predsa neodpovedá.
+ */
+export function adminDatabaseDown({ kedy, databaza, chyba }) {
+  const riadky = [
+    ['Kedy', kedy],
+    ['Databáza', databaza],
+    ['Chyba', chyba],
+  ];
+
+  const text = [
+    'Pravidelná kontrola sa k databáze letného kina nedostala.',
+    'Kým to trvá, stránka nevie ukázať voľné termíny ani prijať novú žiadosť.',
+    '',
+    lines(riadky),
+    '',
+    'Najčastejšia príčina: Supabase pozastavil bezplatný projekt pre nízku aktivitu.',
+    '',
+    'Čo urobiť:',
+    '1. Otvor https://supabase.com/dashboard a vyber projekt letného kina.',
+    '2. Klikni na Resume project a potvrď.',
+    '',
+    'Obnoviť sa dá do 90 dní od pozastavenia, údaje ostanú zachované.',
+    'Ak pozastavený nie je, pozri runtime logy vo Verceli.',
+    '',
+    'Kontrola beží každý deň. Kým databáza neodpovie, príde tento e-mail raz denne.',
+  ].join('\n');
+
+  const html = page({
+    title: 'Databáza neodpovedá',
+    preview: 'Stránka teraz nevie ukázať kalendár ani prijať žiadosť.',
+    blocks: [
+      para(
+        'Pravidelná kontrola sa k databáze letného kina nedostala. Kým to trvá, stránka ' +
+          'nevie ukázať voľné termíny ani prijať novú žiadosť.'
+      ),
+      ticket(null, riadky),
+      para(
+        `<b style="color:${C.ivory}">Najčastejšia príčina:</b> Supabase pozastavil ` +
+          'bezplatný projekt pre nízku aktivitu. V Supabase vyber projekt letného kina, ' +
+          'klikni na <b style="color:' + C.ivory + '">Resume project</b> a potvrď. Obnoviť ' +
+          'sa dá do 90 dní od pozastavenia, údaje ostanú zachované.'
+      ),
+      button('https://supabase.com/dashboard', 'Otvoriť Supabase'),
+      para(
+        'Ak projekt pozastavený nie je, pozri runtime logy vo Verceli. Kontrola beží ' +
+          'každý deň, takže kým databáza neodpovie, príde tento e-mail raz denne.',
+        C.ash
+      ),
+    ],
+    foot: false,
+  });
+
+  return { subject: 'Databáza letného kina neodpovedá', text, html };
+}
+
 /* --------------------------------------------- 2. potvrdenie o prijatí */
 
 export function guestReceived(r, settings) {

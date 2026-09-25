@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { encode as encodeBySquare, PaymentOptions, CurrencyCode } from 'bysquare/pay';
 
-import { db, getSettings, setSettings, init, SETTING_KEYS, SCOPES } from './db.js';
+import { db, describe, getSettings, setSettings, init, SETTING_KEYS, SCOPES } from './db.js';
 import { addDays, daysBetween, isIsoDate, today } from './dates.js';
 import { buildAvailability, dateStatus } from './availability.js';
 import { normalisePhone, validateReservation } from './validate.js';
@@ -21,6 +21,7 @@ import {
 } from './auth.js';
 import { adminAddress, mailStatus, sendAll, sendMail } from './mailer.js';
 import {
+  adminDatabaseDown,
   adminNewRequest,
   guestBackupTaken,
   guestDecision,
@@ -61,6 +62,16 @@ app.use((req, res, next) => {
   res.set(SECURITY_HEADERS);
   next();
 });
+
+/*
+ * Udržiavanie databázy sa registruje ešte pred nasledujúcim middlewarom, a to
+ * zámerne. Keby bola databáza pozastavená, init() by zlyhal pre každú
+ * požiadavku a Express by rovno vrátil 500 — kontrola by sa nedostala ani
+ * k tomu, aby správcovi napísala, čo sa stalo. Takto si init() volá sama
+ * a jeho chybu zachytí. Handler je deklarácia funkcie nižšie v súbore.
+ */
+app.get('/api/cron/keepalive', keepaliveRoute);
+app.post('/api/cron/keepalive', keepaliveRoute);
 
 /* Schéma sa pripraví raz za život inštancie; ďalšie požiadavky čakajú na ňu. */
 app.use((req, res, next) => {
@@ -522,7 +533,13 @@ app.post(
  * „čaká", nie je čo pripomínať — v odpovedi sa preto vypíše zvlášť, nech to
  * správca v paneli vidí.
  */
-function cronAuthorised(req) {
+/*
+ * Kto úlohu volá: 'cron' (Vercel s tajomstvom), 'panel' (prihlásený správca)
+ * alebo nikto. Rozlišuje sa preto, lebo do tabuľky heartbeat sa zapisuje len
+ * skutočný naplánovaný beh — ručné kliknutie v paneli by inak zakrylo, že
+ * cron prestal chodiť.
+ */
+function cronCaller(req) {
   /*
    * `trim()` nie je kozmetika. Tajomstvo sa do premenných dostane kopírovaním
    * a zalomenie riadka na konci sa veze s ním. Vercel taký build odmietne, ale
@@ -536,12 +553,26 @@ function cronAuthorised(req) {
     const podany = header.startsWith('Bearer ') ? header.slice(7) : '';
     // Rovnaká dĺžka je podmienka timingSafeEqual, nie zjednodušenie porovnania.
     if (podany.length === secret.length && crypto.timingSafeEqual(Buffer.from(podany), Buffer.from(secret))) {
-      return true;
+      return 'cron';
     }
   }
   // Správca sa dostane dnu aj bez tajomstva, nech si vie spustenie vyskúšať.
-  if (!isAuthed(req)) return false;
-  return req.method === 'GET' || req.get('X-Requested-With') === 'kino-admin';
+  if (!isAuthed(req)) return null;
+  if (req.method !== 'GET' && req.get('X-Requested-With') !== 'kino-admin') return null;
+  return 'panel';
+}
+
+/* Zapíše, že úloha prebehla. Zlyhanie zápisu nesmie zhodiť samotnú úlohu. */
+async function stampHeartbeat(name, detail) {
+  try {
+    await db.run(
+      `INSERT INTO heartbeat (name, at, detail) VALUES (?, ?, ?)
+       ON CONFLICT (name) DO UPDATE SET at = excluded.at, detail = excluded.detail`,
+      [name, new Date().toISOString(), detail ? String(detail).slice(0, 200) : null]
+    );
+  } catch (err) {
+    console.error(`heartbeat ${name} sa nezapísal:`, err.message);
+  }
 }
 
 async function runReminders() {
@@ -603,18 +634,145 @@ async function runReminders() {
 }
 
 const remindersRoute = route(async (req, res) => {
-  if (!cronAuthorised(req)) {
+  const kto = cronCaller(req);
+  if (!kto) {
     res.status(401).json({ error: 'Neoprávnená požiadavka.' });
     return;
   }
   res.set('Cache-Control', 'no-store');
   const vysledok = await runReminders();
+  if (kto === 'cron') {
+    await stampHeartbeat('reminders', `odoslané ${vysledok.poslane}, nepodarilo sa ${vysledok.preskocene}`);
+  }
   res.status(vysledok.ok ? 200 : 502).json(vysledok);
 });
 
 // GET pre Vercel Cron, POST pre tlačidlo v paneli.
 app.get('/api/cron/reminders', remindersRoute);
 app.post('/api/cron/reminders', remindersRoute);
+
+/* ------------------------------------------------ udržiavanie databázy (cron) */
+
+/*
+ * Supabase na bezplatnom pláne pozastaví projekt, ktorý za posledných 7 dní
+ * nemal dosť databázovej aktivity; podľa dokumentácie na udržanie treba
+ * „zopár požiadaviek do databázy každý deň". Mimo sezóny si nikto nič
+ * nerezervuje a databázu by budil len ranný cron pripomienok s dvoma
+ * dotazmi. To je na hrane.
+ *
+ * Táto kontrola beží večer, na opačnej strane dňa, a pošle päť samostatných
+ * dotazov: čítanie, zápis, overenie zápisu, dotaz na skutočnú tabuľku a
+ * upratanie starých záznamov obmedzovača. Zápis je najjednoznačnejšia
+ * aktivita, akú databáza pozná.
+ *
+ * Vercel na nečinnosť nereaguje: funkcie sa spúšťajú na požiadavku a medzi
+ * nimi nebežia vôbec, takže nemajú čo zaspať. Denné volanie ho aj tak prebudí.
+ *
+ * Keď databáza neodpovie, správcovi odíde e-mail s návodom na obnovu — len
+ * pri naplánovanom behu; kto klikol v paneli, chybu vidí na obrazovke.
+ */
+
+// Najdlhšie okno obmedzovača je hodina; deň je dostatočná rezerva.
+const RATE_HITS_KEEP_MS = 24 * 60 * 60 * 1000;
+
+async function runKeepalive(kto) {
+  const zaciatok = Date.now();
+  // Pri pozastavenej databáze to padne už tu — preto sa init() volá v rámci kontroly.
+  await init();
+
+  await db.get('SELECT 1 AS ok');
+
+  const stamp = new Date().toISOString();
+  const name = kto === 'cron' ? 'keepalive' : 'keepalive_manual';
+  await db.run(
+    `INSERT INTO heartbeat (name, at, detail) VALUES (?, ?, ?)
+     ON CONFLICT (name) DO UPDATE SET at = excluded.at, detail = excluded.detail`,
+    [name, stamp, describe()]
+  );
+
+  // Zápis sa overí spätným čítaním. `>=`, lebo súbežný beh mohol medzitým
+  // zapísať novší čas — to je v poriadku, nie výpadok.
+  const zapisane = await db.get('SELECT at FROM heartbeat WHERE name = ?', [name]);
+  if (!zapisane || !(zapisane.at >= stamp)) throw new Error('zápis do databázy sa nepotvrdil');
+
+  const { n } = await db.get('SELECT COUNT(*) AS n FROM reservations');
+  const { changes } = await db.run('DELETE FROM rate_hits WHERE at < ?', [
+    Date.now() - RATE_HITS_KEEP_MS,
+  ]);
+
+  return {
+    ok: true,
+    kto,
+    databaza: describe(),
+    dotazov: 5,
+    ms: Date.now() - zaciatok,
+    rezervacii: Number(n),
+    vycistene: changes,
+    at: stamp,
+  };
+}
+
+/*
+ * Chyba z ovládača ide do e-mailu aj do odpovede, takže nesmie niesť adresu
+ * databázy s heslom. postgres.js ju do správ bežne nedáva, ale istota je
+ * lacnejšia než únik.
+ */
+function cleanDbError(err) {
+  return String(err?.message || err || 'neznáma chyba')
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[adresa]')
+    .slice(0, 300);
+}
+
+/*
+ * Registrovaný je hore, pred globálnym init() middlewarom (viď komentár tam).
+ * Preto nejde cez route() a všetky chyby si zachytáva sám.
+ */
+async function keepaliveRoute(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const kto = cronCaller(req);
+  if (!kto) {
+    res.status(401).json({ error: 'Neoprávnená požiadavka.' });
+    return;
+  }
+  try {
+    res.json(await runKeepalive(kto));
+  } catch (err) {
+    const chyba = cleanDbError(err);
+    console.error('udržiavanie databázy zlyhalo:', chyba);
+    let upozornenie = false;
+    if (kto === 'cron' && adminAddress()) {
+      const kedy = new Date().toLocaleString('sk-SK', { timeZone: 'Europe/Bratislava' });
+      const odoslane = await sendMail({
+        to: adminAddress(),
+        ...adminDatabaseDown({ kedy, databaza: describe(), chyba }),
+      });
+      upozornenie = odoslane.ok;
+    }
+    // `error` číta panel — bez neho by v hlásení stálo len „Chyba 503".
+    res.status(503).json({
+      ok: false,
+      error: `Databáza neodpovedá: ${chyba}`,
+      kto,
+      databaza: describe(),
+      chyba,
+      upozornenie,
+    });
+  }
+}
+
+/* Kedy naplánované úlohy naposledy naozaj prebehli — pre panel. */
+app.get(
+  '/api/admin/heartbeat',
+  requireAdmin,
+  route(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const zaznamy = {};
+    for (const r of await db.all('SELECT name, at, detail FROM heartbeat')) {
+      zaznamy[r.name] = { at: r.at, detail: r.detail };
+    }
+    res.json({ zaznamy, teraz: new Date().toISOString(), databaza: describe() });
+  })
+);
 
 app.delete(
   '/api/admin/reservations/:id',

@@ -243,6 +243,79 @@
       .then(function () { btn.disabled = false; });
   });
 
+  /* --------------------------------------------------- databáza a cron */
+
+  /*
+   * Runtime logy na Verceli Hobby vydržia krátko, takže z nich sa spätne
+   * nezistí, či cron chodí každý deň. Server si pri každom naplánovanom behu
+   * zapíše čas a tu sa ukáže. Ručné overenie sa zapisuje zvlášť, aby
+   * nezakrylo, že automatický beh vypadol.
+   */
+
+  // Denný beh plus hodina, o ktorú Hobby smie posunúť spustenie.
+  var CRON_LIMIT_H = 30;
+
+  function kedy(iso) {
+    var d = new Date(iso);
+    var dnes = new Date();
+    var vcera = new Date(dnes.getTime() - 86400000);
+    var cas = d.toLocaleTimeString("sk-SK", { hour: "2-digit", minute: "2-digit" });
+    if (d.toDateString() === dnes.toDateString()) return "dnes o " + cas;
+    if (d.toDateString() === vcera.toDateString()) return "včera o " + cas;
+    return d.getDate() + ". " + (d.getMonth() + 1) + ". o " + cas;
+  }
+
+  // Rozvrh je v UTC; miestny čas sa dopočíta, nech sedí v lete aj v zime.
+  function miestne(utcHodina) {
+    var d = new Date();
+    d.setUTCHours(utcHodina, 0, 0, 0);
+    return d.toLocaleTimeString("sk-SK", { hour: "numeric", minute: "2-digit" });
+  }
+
+  function riadok(nazov, zaznam, teraz, kedyPride) {
+    if (!zaznam) return "<b>" + nazov + ":</b> zatiaľ bez záznamu — prvý príde " + kedyPride + ".";
+    var hodin = (teraz - new Date(zaznam.at).getTime()) / 3600000;
+    var text = "<b>" + nazov + ":</b> " + esc(kedy(zaznam.at));
+    if (hodin > CRON_LIMIT_H) {
+      return text + ' — <span class="hb-late">vyše dňa bez behu</span>, skontroluj Vercel → Settings → Cron Jobs.';
+    }
+    return text + " — v poriadku.";
+  }
+
+  function loadHeartbeat() {
+    var box = $("hbState");
+    if (!box) return;
+    api("/api/admin/heartbeat")
+      .then(function (h) {
+        var teraz = new Date(h.teraz).getTime();
+        box.innerHTML =
+          riadok("Večerná kontrola", h.zaznamy.keepalive, teraz,
+                 "večer medzi " + miestne(19) + " a " + miestne(20)) +
+          "<br>" +
+          riadok("Ranné pripomienky", h.zaznamy.reminders, teraz,
+                 "ráno medzi " + miestne(7) + " a " + miestne(8)) +
+          // Ručné overenie sa ukazuje zvlášť: potvrdí, že tlačidlo niečo urobilo,
+          // a pritom sa nevydáva za naplánovaný beh.
+          (h.zaznamy.keepalive_manual
+            ? "<br>Ručne overené: " + esc(kedy(h.zaznamy.keepalive_manual.at)) + "."
+            : "") +
+          "<br>Databáza: " + esc(h.databaza) + ".";
+      })
+      .catch(function (e) { if (e.message !== "odhlásené") box.textContent = e.message; });
+  }
+
+  $("hbRun").addEventListener("click", function () {
+    var btn = $("hbRun");
+    btn.disabled = true;
+    api("/api/cron/keepalive", { method: "POST" })
+      .then(function (r) {
+        toast("Databáza odpovedala za " + r.ms + " ms, všetkých " + r.dotazov + " dotazov prešlo.");
+        loadHeartbeat();
+      })
+      .catch(function (e) { if (e.message !== "odhlásené") toast(e.message, true); })
+      .then(function () { btn.disabled = false; });
+  });
+
   /* ------------------------------------------------- určenie termínov */
 
   var SCOPE_LABEL = { zaluzie: "iba Veľké Zálužie", all: "aj okolité obce", approval: "po dohode" };
@@ -593,6 +666,7 @@
     loadBlocklist();
     loadSettings();
     loadMailState();
+    loadHeartbeat();
     if (dlg.showModal) dlg.showModal();
     else dlg.setAttribute("open", "");
   });

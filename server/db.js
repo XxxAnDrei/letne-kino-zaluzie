@@ -74,6 +74,19 @@ const SCHEMA = [
     key    TEXT NOT NULL,
     at     ${T.big} NOT NULL
   )`,
+  /*
+   * Posledný signál od naplánovaných úloh. Slúži na dve veci: zápis sem je
+   * databázová aktivita, ktorú Supabase počíta, aby bezplatný projekt
+   * nepozastavil; a panel z neho ukáže, kedy cron naposledy naozaj prebehol.
+   * Runtime logy na Verceli Hobby vydržia len krátko, takže bez tejto tabuľky
+   * by sa to spätne overiť nedalo. Nová tabuľka, preto stačí CREATE — ALTER
+   * treba len pri stĺpcoch do už existujúcich tabuliek.
+   */
+  `CREATE TABLE IF NOT EXISTS heartbeat (
+    name   TEXT PRIMARY KEY,
+    at     TEXT NOT NULL,
+    detail TEXT
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_res_date   ON reservations(date)`,
   `CREATE INDEX IF NOT EXISTS idx_res_status ON reservations(status)`,
   `CREATE INDEX IF NOT EXISTS idx_rate       ON rate_hits(bucket, key, at)`,
