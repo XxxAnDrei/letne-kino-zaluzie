@@ -9,3 +9,6 @@ data/
 .DS_Store
 npm-debug.log*
 public/vendor/
+
+# graphify knowledge-graph output (generated locally)
+graphify-out/
